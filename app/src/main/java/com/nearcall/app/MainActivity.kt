@@ -296,8 +296,8 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface fun netInfo(): String = MeshService.instance?.netInfo() ?: "{}"
 
         // messaging
-        @JavascriptInterface fun send(num: String, mid: String, text: String, rp: String) { MeshService.instance?.sendText(num, mid, text, rp) }
-        @JavascriptInterface fun sendFile(num: String, mid: String, kind: String, dur: Int) { MeshService.instance?.sendFile(num, mid, kind, dur) }
+        @JavascriptInterface fun send(num: String, mid: String, text: String, rp: String, via: String) { MeshService.instance?.sendText(num, mid, text, rp, via) }
+        @JavascriptInterface fun sendFile(num: String, mid: String, kind: String, dur: Int, via: String) { MeshService.instance?.sendFile(num, mid, kind, dur, via) }
         @JavascriptInterface fun joinChannel(name: String) { MeshService.instance?.joinChannel(name) }
         @JavascriptInterface fun leaveChannel(name: String) { MeshService.instance?.leaveChannel(name) }
         @JavascriptInterface fun sendChannel(name: String, mid: String, text: String) { MeshService.instance?.sendChannel(name, mid, text) }
@@ -307,7 +307,7 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface fun trust(num: String) { MeshService.instance?.trust(num) }
 
         // calls
-        @JavascriptInterface fun call(num: String) { MeshService.instance?.startCall(num) }
+        @JavascriptInterface fun call(num: String, via: String) { MeshService.instance?.startCall(num, via) }
         @JavascriptInterface fun accept() { MeshService.instance?.acceptCall() }
         @JavascriptInterface fun reject() { MeshService.instance?.rejectCall() }
         @JavascriptInterface fun end() { MeshService.instance?.endCall() }
@@ -330,6 +330,11 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface fun setRelay(on: Boolean) {
             prefs().edit().putBoolean("relay", on).apply()
             MeshService.instance?.setRelay(on)
+        }
+
+        @JavascriptInterface fun setBt(on: Boolean) {
+            prefs().edit().putBoolean("bt", on).apply()
+            MeshService.instance?.setBt(on)
         }
 
         @JavascriptInterface fun setLan(on: Boolean) {

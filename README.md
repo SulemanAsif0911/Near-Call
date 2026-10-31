@@ -1,4 +1,4 @@
-# NearCall v2
+# NearCall v3
 
 Offline chat and calls over Bluetooth and Wi-Fi / hotspot. No SIM, no internet.
 Native Kotlin shell + WebView UI (`app/src/main/assets/www`), same format as your other APKs.
@@ -19,6 +19,16 @@ download `NearCall.apk` from the run's artifacts or the Releases page.
 2. Three phones in a line (A - B - C, A and C out of Bluetooth range): A messages C through B.
 3. Hotspot: one phone turns on its hotspot, the others join that Wi-Fi (no internet needed). They link over Wi-Fi.
 4. Turn off a phone, send it a message, turn it back on: the message is delivered when it returns.
+
+## Two sections: Bluetooth and Wi-Fi / Hotspot
+- A switch at the top of Chats, Dial and People picks the section. Each section has its own contacts, chats and call log.
+- Messages, photos, voice notes and calls sent from a section use that link first.
+- If that link has no way to reach the person, the packet switches to the other link by itself (checked per packet,
+  and per voice frame during a call) and the bubble shows "↪ Wi-Fi" / "↪ Bluetooth". It switches back when the link returns.
+- Channels and SOS use both links. Relaying bridges both links.
+- Wi-Fi link loss is noticed in about 10 s, Bluetooth links reconnect within about 1 s of a drop,
+  and unacknowledged messages are retried after 8 s, 16 s, 32 s ... up to 2 min.
+- Settings has a separate on/off switch for the Bluetooth link and for the Wi-Fi / hotspot link.
 
 ## Known limits
 - Android only; needs Google Play Services (Nearby Connections).

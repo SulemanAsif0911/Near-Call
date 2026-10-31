@@ -93,6 +93,38 @@ class LanLink(
         }
     }
 
+    /** Some hotspots and routers drop broadcasts, so also knock on every address of the local /24. */
+    fun sweep() {
+        val s = sock ?: return
+        exec.execute {
+            val d = ByteArray(7)
+            d[0] = M0
+            d[1] = M1
+            d[2] = HELLO
+            System.arraycopy(nodeId, 0, d, 3, 4)
+            try {
+                val en = NetworkInterface.getNetworkInterfaces()
+                while (en != null && en.hasMoreElements()) {
+                    val ni = en.nextElement()
+                    if (!ni.isUp || ni.isLoopback) continue
+                    val n = ni.name ?: ""
+                    if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("tun") || n.startsWith("dummy")) continue
+                    for (ia in ni.interfaceAddresses) {
+                        val raw = ia.address?.address ?: continue
+                        if (raw.size != 4) continue
+                        val me = raw[3].toInt() and 255
+                        for (host in 1..254) {
+                            if (host == me) continue
+                            val t = byteArrayOf(raw[0], raw[1], raw[2], host.toByte())
+                            try { s.send(DatagramPacket(d, d.size, InetAddress.getByAddress(t), PORT)) } catch (_: Exception) {}
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     /** Shout "I'm here" on every Wi-Fi / hotspot network this phone is part of. */
     fun broadcastHello() {
         val s = sock ?: return

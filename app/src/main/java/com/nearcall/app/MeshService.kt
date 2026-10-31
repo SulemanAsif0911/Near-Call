@@ -6,6 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -21,6 +23,7 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -55,7 +58,7 @@ import kotlin.random.Random
 
 private data class Peer(
     val id: String, var num: String, var name: String, var hp: Int, var last: Long,
-    var pk: String = "", var av: Int = 0
+    var pk: String = "", var av: Int = 0, var btSeen: Long = 0L
 )
 
 private data class Route(val ep: String, val hp: Int)
@@ -72,6 +75,7 @@ private class Inc(val total: Int) {
     var ts = 0L
     val parts = arrayOfNulls<ByteArray>(total)
     var got = 0
+    var via = "bt"
     val born = System.currentTimeMillis()
 }
 
@@ -181,6 +185,13 @@ class MeshService : Service() {
     private val rate = ConcurrentHashMap<String, LongArray>()
     private val pingAt = ConcurrentHashMap<String, Pair<String, Long>>()
     private var lastSos = 0L
+    private val delivered: MutableSet<String> = Collections.synchronizedSet(HashSet<String>())
+    private val lastMissed = ConcurrentHashMap<String, Long>()
+    private var lanTicks = 0
+    private var btTicks = 0
+    @Volatile private var btOn = true
+    @Volatile private var callVia = "bt"
+    @Volatile private var lastUsed = ""
     private var lan: LanLink? = null
     private val lanSeen = ConcurrentHashMap<String, Long>()
     @Volatile private var lanOn = true
@@ -236,7 +247,14 @@ class MeshService : Service() {
             { ip, id -> h.post { onLanHello(ip, bytesToHex(id, 0, 4)) } }
         )
         if (lanOn) lan?.start()
+        val f = IntentFilter()
+        f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        f.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+        f.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
+        try { ContextCompat.registerReceiver(this, stateRx, f, ContextCompat.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
         h.postDelayed(lanTick, 3000)
+        h.postDelayed(btTick, 6000)
+        h.postDelayed(pendTick, 8000)
         h.postDelayed(maintenance, 8000)
         emitPeers()
     }
@@ -252,6 +270,7 @@ class MeshService : Service() {
         vnOn = false
         vnPlayId = ""
         lan?.stop()
+        try { unregisterReceiver(stateRx) } catch (_: Exception) {}
         try {
             client.stopAdvertising()
             client.stopDiscovery()
@@ -267,6 +286,7 @@ class MeshService : Service() {
         nm = (p.getString("name", "") ?: "").replace("|", " ").take(24)
         av = p.getInt("av", 0)
         relay = p.getBoolean("relay", true)
+        btOn = p.getBoolean("bt", true)
     }
 
     private fun loadAll() {
@@ -312,12 +332,31 @@ class MeshService : Service() {
 
     private fun startNearby() {
         if (num.isEmpty() || !Perms.hasNearby(this)) return
-        val ao = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-        client.startAdvertising(advName(), SERVICE_ID, connCb, ao).addOnFailureListener { }
+        startAdvertising()
         startDiscovery()
     }
 
+    /** Safe to call again and again: if we already advertise, Nearby just reports that and we ignore it. */
+    private fun startAdvertising() {
+        if (!btOn || num.isEmpty() || !Perms.hasNearby(this)) return
+        val ao = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+        client.startAdvertising(advName(), SERVICE_ID, connCb, ao).addOnFailureListener { }
+    }
+
+    private val restartRun = Runnable {
+        startNearby()
+        if (lanOn) { lan?.stop(); lan?.start(); lan?.broadcastHello() }
+    }
+
+    private val stateRx = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            h.removeCallbacks(restartRun)
+            h.postDelayed(restartRun, 1500)
+        }
+    }
+
     private fun startDiscovery() {
+        if (!btOn) return
         val d = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
         client.startDiscovery(SERVICE_ID, discCb, d).addOnFailureListener { }
     }
@@ -328,7 +367,8 @@ class MeshService : Service() {
             val rid = parts.getOrNull(0) ?: return
             if (rid == nodeId) return
             upsertPeer(rid, parts.getOrNull(1) ?: "", parts.getOrNull(2) ?: "", 1, "", 0)
-            if (neighbors.containsValue(rid) || btCount() + pending.size >= MAX_NEIGHBORS) return
+            directory[rid]?.btSeen = System.currentTimeMillis()
+            if (btHas(rid) || btCount() + pending.size >= MAX_NEIGHBORS) return
             // only the higher id initiates, so two phones never request each other at once
             if (nodeId > rid) {
                 client.requestConnection(advName(), ep, connCb).addOnFailureListener { }
@@ -341,7 +381,7 @@ class MeshService : Service() {
     private val connCb = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(ep: String, info: ConnectionInfo) {
             val rid = info.endpointName.substringBefore('|')
-            if (btCount() + pending.size >= MAX_NEIGHBORS || neighbors.containsValue(rid)) {
+            if (btCount() + pending.size >= MAX_NEIGHBORS || btHas(rid)) {
                 client.rejectConnection(ep)
                 return
             }
@@ -360,6 +400,8 @@ class MeshService : Service() {
                 flushStore(ep)
                 updateNotif()
                 schedulePeers()
+            } else {
+                scheduleRediscover()
             }
         }
 
@@ -369,6 +411,7 @@ class MeshService : Service() {
             routes.entries.removeAll { it.value.ep == ep }
             updateNotif()
             schedulePeers()
+            scheduleRediscover()
         }
     }
 
@@ -402,6 +445,8 @@ class MeshService : Service() {
     }
 
     /** Bluetooth/Nearby links only; Wi-Fi neighbours don't use up those slots. */
+    private fun btHas(id: String): Boolean = neighbors.entries.any { !it.key.startsWith("lan:") && it.value == id }
+
     private fun btCount(): Int = neighbors.keys.count { !it.startsWith("lan:") }
 
     // ---------------------------------------------------------------- routing
@@ -426,23 +471,79 @@ class MeshService : Service() {
         if (r == null || hp <= r.hp || !neighbors.containsKey(r.ep)) routes[src] = Route(ep, hp)
     }
 
-    /** Send via the learned route if we have one, otherwise flood to every neighbour except `except`. */
-    private fun forwardBytes(dst: String, bytes: ByteArray, except: String?): Boolean {
-        val target = resolve(dst)
-        val r = if (target.isNotEmpty()) routes[target] else null
-        if (r != null && neighbors.containsKey(r.ep) && r.ep != except) {
-            send(r.ep, bytes)
-            return true
-        }
-        var sent = false
-        for (ep in neighbors.keys) {
-            if (ep != except) { send(ep, bytes); sent = true }
-        }
-        return sent
+    private fun mediumOf(ep: String) = if (ep.startsWith("lan:")) "wifi" else "bt"
+    private fun other(m: String) = if (m == "wifi") "bt" else "wifi"
+    private fun hasLink(m: String) = neighbors.keys.any { mediumOf(it) == m }
+
+    private fun used(l: List<String>): String {
+        val b = l.any { mediumOf(it) == "bt" }
+        val w = l.any { mediumOf(it) == "wifi" }
+        return if (b && w) "both" else if (w) "wifi" else if (b) "bt" else ""
     }
+
+    /**
+     * Sends a packet. `pref` is "bt", "wifi" or "any".
+     *  - "bt" / "wifi": use that kind of link. If it has no way to reach the target right now, the packet
+     *    switches to the other kind of link by itself (automatic failover, checked for every packet).
+     *  - "any": use every link (relaying for others, acks).
+     * Returns the link that was used ("bt", "wifi", "both") or "" if nothing could be sent.
+     */
+    private fun fwd(dst: String, bytes: ByteArray, except: String?, pref: String): String {
+        val target = resolve(dst)
+        val eps = neighbors.keys.filter { it != except }
+        if (eps.isEmpty()) return ""
+        if (pref == "any") {
+            if (target.isNotEmpty()) {
+                val direct = eps.filter { neighbors[it] == target }
+                if (direct.isNotEmpty()) {
+                    for (ep in direct) send(ep, bytes)
+                    return used(direct)
+                }
+                val r = routes[target]
+                if (r != null && eps.contains(r.ep)) {
+                    send(r.ep, bytes)
+                    return mediumOf(r.ep)
+                }
+            }
+            for (ep in eps) send(ep, bytes)
+            return used(eps)
+        }
+        val order = listOf(pref, other(pref))
+        if (target.isNotEmpty()) {
+            // 1) a direct link to the target, preferred kind first, then the other kind
+            for (m in order) {
+                val direct = eps.filter { mediumOf(it) == m && neighbors[it] == target }
+                if (direct.isNotEmpty()) {
+                    for (ep in direct) send(ep, bytes)
+                    return m
+                }
+            }
+            // 2) the route we learned
+            val r = routes[target]
+            if (r != null && eps.contains(r.ep)) {
+                send(r.ep, bytes)
+                return mediumOf(r.ep)
+            }
+        }
+        // 3) flood through neighbours of the preferred kind, else the other kind
+        for (m in order) {
+            val pool = eps.filter { mediumOf(it) == m }
+            if (pool.isNotEmpty()) {
+                for (ep in pool) send(ep, bytes)
+                return m
+            }
+        }
+        return ""
+    }
+
+    private fun forwardBytes(dst: String, bytes: ByteArray, except: String?): Boolean =
+        fwd(dst, bytes, except, "any").isNotEmpty()
 
     private fun forward(o: JSONObject, except: String?): Boolean =
         forwardBytes(o.optString("d"), encodeJson(o), except)
+
+    private fun forwardPref(o: JSONObject, pref: String): String =
+        fwd(o.optString("d"), encodeJson(o), null, pref)
 
     private fun base(t: String, dst: String, ttl: Int): JSONObject =
         JSONObject().put("t", t).put("i", randomHex(8)).put("s", nodeId).put("d", dst)
@@ -457,14 +558,14 @@ class MeshService : Service() {
         for (ep in neighbors.keys) send(ep, encodeJson(o))
     }
 
-    /** At most 60 control packets a minute from any one phone, so nobody can flood the mesh. */
+    /** At most 100 control packets a minute from any one phone, so nobody can flood the mesh. */
     private fun allow(src: String): Boolean {
         val now = System.currentTimeMillis()
         val r = rate.getOrPut(src) { longArrayOf(now, 0L) }
         return synchronized(r) {
             if (now - r[0] > 60000) { r[0] = now; r[1] = 0L }
             r[1] = r[1] + 1
-            r[1] <= 60
+            r[1] <= 100
         }
     }
 
@@ -477,12 +578,15 @@ class MeshService : Service() {
         val hp = o.optInt("hp") + 1
         o.put("hp", hp)
 
-        if (!markSeen(id)) {
-            // retransmission of something we already have: our ack may have been lost, so ack again
-            if (t == "msg" && forMe(dst)) sendAck(src, id)
+        // rate limit first: a packet we drop here must still be accepted when it is offered again
+        if (!allow(src)) return
+        val mine = forMe(dst) && (t == "msg" || t == "bm")
+        if (mine) {
+            // messages and files for us are deduplicated by what we really delivered, not by "seen"
+            if (t == "msg" && delivered.contains(id)) { sendAck(src, id); return }
+        } else if (!markSeen(id)) {
             return
         }
-        if (!allow(src)) return
         learnRoute(src, ep, hp)
 
         when (t) {
@@ -495,7 +599,7 @@ class MeshService : Service() {
             "sos" -> { deliverSos(o); relayOn(o, ep); return }
             "ack" -> removeStored(o.optString("m"))
         }
-        if (forMe(dst)) deliver(o, src) else relayOn(o, ep)
+        if (forMe(dst)) deliver(o, src, mediumOf(ep)) else relayOn(o, ep)
     }
 
     private fun relayOn(o: JSONObject, from: String) {
@@ -508,7 +612,7 @@ class MeshService : Service() {
         forward(o, from)
     }
 
-    private fun deliver(o: JSONObject, src: String) {
+    private fun deliver(o: JSONObject, src: String, via: String) {
         when (o.optString("t")) {
             "msg" -> {
                 val pk = o.optString("pk")
@@ -518,21 +622,35 @@ class MeshService : Service() {
                 if (!bind(from, src, pk, name)) return
                 if (blocked.contains(from)) return
                 val mid = o.optString("i")
+                if (body.optBoolean("mc")) {
+                    // "you missed a call from me" that waited until we came back
+                    val ts = o.optLong("ts", System.currentTimeMillis())
+                    delivered.add(mid)
+                    sendAck(src, mid)
+                    val last = lastMissed[from] ?: 0L
+                    if (Math.abs(ts - last) > 60000) {
+                        lastMissed[from] = ts
+                        notifyMissed(from, name)
+                        emit(JSONObject().put("k", "missed").put("num", from).put("name", name).put("via", via).put("ts", ts))
+                    }
+                    return
+                }
                 val text = body.optString("x")
                 val ev = JSONObject().put("k", "msg").put("from", from).put("name", name)
-                    .put("mid", mid).put("text", text).put("ts", o.optLong("ts", System.currentTimeMillis()))
+                    .put("mid", mid).put("text", text).put("via", via).put("ts", o.optLong("ts", System.currentTimeMillis()))
                 val rp = body.optJSONObject("rp")
                 if (rp != null) ev.put("rp", rp)
                 if (sink == null && shouldNotify(from)) notifyMessage(from, name, text, from)
+                delivered.add(mid)
                 emit(ev)
                 sendAck(src, mid)
             }
-            "bm" -> onBlobMeta(o, src)
+            "bm" -> onBlobMeta(o, src, via)
             "ack" -> {
                 removeStored(o.optString("m"))
                 emit(JSONObject().put("k", "ack").put("mid", o.optString("m")))
             }
-            "call" -> h.post { onCallSignal(o, src) }
+            "call" -> h.post { onCallSignal(o, src, via) }
             "ping" -> {
                 val r = base("pong", src, MAX_TTL).put("m", o.optString("i"))
                 markSeen(r.getString("i"))
@@ -596,6 +714,7 @@ class MeshService : Service() {
         saveKnown()
         flushWait(n)
         emitPeers()
+        emit(JSONObject().put("k", "trusted").put("num", n))
     }
 
     private fun saveKnown() {
@@ -607,20 +726,20 @@ class MeshService : Service() {
     // ---------------------------------------------------------------- text messages
 
     /** Public: the UI sends a text to a phone number. `rp` is an optional JSON {m,t} for a reply. */
-    fun sendText(toNum: String, mid: String, text: String, rp: String) {
+    fun sendText(toNum: String, mid: String, text: String, rp: String, via: String) {
         if (toNum.isEmpty() || toNum == num) return
         val k = known[toNum]
         if (k == null) {
             addWait(
                 JSONObject().put("kind", "text").put("num", toNum).put("mid", mid)
-                    .put("text", text).put("rp", rp).put("ts", System.currentTimeMillis())
+                    .put("text", text).put("rp", rp).put("via", via).put("ts", System.currentTimeMillis())
             )
             return
         }
-        sendTextTo(k, mid, text, rp, System.currentTimeMillis())
+        sendTextTo(k, mid, text, rp, System.currentTimeMillis(), via)
     }
 
-    private fun sendTextTo(k: Known, mid: String, text: String, rp: String, ts: Long) {
+    private fun sendTextTo(k: Known, mid: String, text: String, rp: String, ts: Long, pv: String) {
         val key = crypto.shared(k.pk) ?: return
         val body = JSONObject().put("n", num).put("nm", nm).put("x", text.take(2000))
         if (rp.isNotEmpty()) {
@@ -628,10 +747,12 @@ class MeshService : Service() {
         }
         val e = Base64.encodeToString(crypto.seal(key, body.toString().toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
         val o = JSONObject().put("t", "msg").put("i", mid).put("s", nodeId).put("d", k.id)
-            .put("ttl", MAX_TTL).put("hp", 0).put("pk", crypto.pubB64).put("e", e).put("ts", ts)
+            .put("ttl", MAX_TTL).put("hp", 0).put("pk", crypto.pubB64).put("e", e).put("ts", ts).put("pv", pv)
         markSeen(mid)
+        removeStored(mid)   // a resend replaces the old copy (it may be locked to an old key)
         addStore(o)
-        if (forward(o, null)) emit(JSONObject().put("k", "relayed").put("mid", mid))
+        val usedM = forwardPref(o, pv)
+        if (usedM.isNotEmpty()) emit(JSONObject().put("k", "relayed").put("mid", mid).put("via", usedM))
     }
 
     // ---------------------------------------------------------------- store and forward
@@ -661,12 +782,16 @@ class MeshService : Service() {
     private fun flushStore(ep: String) {
         val now = System.currentTimeMillis()
         val copy = synchronized(store) {
-            store.removeAll { now - it.optLong("sa") > 24 * 3600 * 1000L }
+            store.removeAll { now - it.optLong("sa") > (if (it.optString("s") == nodeId) 7 * 24 * 3600 * 1000L else 24 * 3600 * 1000L) }
             ArrayList(store)
         }
         for (o in copy) {
+            val own = o.optString("s") == nodeId
+            val pv = o.optString("pv")
+            // our own message waits for its chosen kind of link while that kind still exists
+            if (own && pv.isNotEmpty() && mediumOf(ep) != pv && hasLink(pv)) continue
             send(ep, encodeJson(o))
-            if (o.optString("s") == nodeId) emit(JSONObject().put("k", "relayed").put("mid", o.optString("i")))
+            if (own) emit(JSONObject().put("k", "relayed").put("mid", o.optString("i")).put("via", mediumOf(ep)))
         }
     }
 
@@ -692,13 +817,15 @@ class MeshService : Service() {
         }
         for (o in items) {
             when (o.optString("kind")) {
-                "text" -> sendTextTo(k, o.optString("mid"), o.optString("text"), o.optString("rp"), o.optLong("ts"))
+                "text" -> sendTextTo(k, o.optString("mid"), o.optString("text"), o.optString("rp"), o.optLong("ts"), o.optString("via", "bt"))
+                "mc" -> sendMissedTo(k, o.optLong("ts"), o.optString("via", "bt"))
                 "img", "vn" -> {
                     val kind = o.optString("kind")
                     val mid = o.optString("mid")
                     val dur = o.optInt("dur")
                     val ts = o.optLong("ts")
-                    Thread { sendBlob(k, mid, kind, dur, ts) }.start()
+                    val pvx = o.optString("via", "bt")
+                    Thread { sendBlob(k, mid, kind, dur, ts, pvx) }.start()
                 }
             }
         }
@@ -707,24 +834,24 @@ class MeshService : Service() {
     // ---------------------------------------------------------------- photos and voice notes
 
     /** Public: send a saved photo ("img") or voice note ("vn") whose file name is `mid`. */
-    fun sendFile(toNum: String, mid: String, kind: String, dur: Int) {
+    fun sendFile(toNum: String, mid: String, kind: String, dur: Int, via: String) {
         if (toNum.isEmpty() || toNum == num || safe(mid).isEmpty()) return
         val k = known[toNum]
         if (k == null) {
             addWait(
                 JSONObject().put("kind", kind).put("num", toNum).put("mid", mid)
-                    .put("dur", dur).put("ts", System.currentTimeMillis())
+                    .put("dur", dur).put("via", via).put("ts", System.currentTimeMillis())
             )
             return
         }
         val ts = System.currentTimeMillis()
-        Thread { sendBlob(k, mid, kind, dur, ts) }.start()
+        Thread { sendBlob(k, mid, kind, dur, ts, via) }.start()
     }
 
     private fun fileFor(kind: String, mid: String): File =
         File(mediaDir(this), if (kind == "img") "img/${safe(mid)}.jpg" else "vn/${safe(mid)}.ul")
 
-    private fun sendBlob(k: Known, mid: String, kind: String, dur: Int, ts: Long) {
+    private fun sendBlob(k: Known, mid: String, kind: String, dur: Int, ts: Long, pv: String) {
         try {
             val f = fileFor(kind, mid)
             if (!f.exists() || f.length() > 400_000L) return
@@ -738,7 +865,7 @@ class MeshService : Service() {
                 .put("ttl", MAX_TTL).put("hp", 0).put("pk", crypto.pubB64).put("e", e)
                 .put("bid", bid).put("c", chunks).put("ts", ts)
             markSeen(o.getString("i"))
-            var sent = forward(o, null)
+            var usedM = forwardPref(o, pv)
             val srcB = hexToBytes(nodeId)
             val dstB = hexToBytes(k.id)
             val bidB = hexToBytes(bid)
@@ -757,15 +884,16 @@ class MeshService : Service() {
                 pkt[17] = (chunks shr 8).toByte()
                 pkt[18] = chunks.toByte()
                 System.arraycopy(sealed, from, pkt, BHDR, to - from)
-                if (forwardBytes(k.id, pkt, null)) sent = true
-                Thread.sleep(15)
+                val um = fwd(k.id, pkt, null, pv)
+                if (um.isNotEmpty()) usedM = um
+                Thread.sleep(if (um == "wifi") 3L else 12L)
             }
-            if (sent) emit(JSONObject().put("k", "relayed").put("mid", mid))
+            if (usedM.isNotEmpty()) emit(JSONObject().put("k", "relayed").put("mid", mid).put("via", usedM))
         } catch (_: Exception) {
         }
     }
 
-    private fun onBlobMeta(o: JSONObject, src: String) {
+    private fun onBlobMeta(o: JSONObject, src: String, via: String) {
         val pk = o.optString("pk")
         val body = decryptFrom(pk, o.optString("e")) ?: return
         val from = body.optString("n")
@@ -781,6 +909,7 @@ class MeshService : Service() {
         inc.body = body
         inc.mid = mid
         inc.src = src
+        inc.via = via
         inc.pk = pk
         inc.ts = o.optLong("ts", System.currentTimeMillis())
         tryComplete(bid)
@@ -838,7 +967,7 @@ class MeshService : Service() {
             val from = body.optString("n")
             val name = body.optString("nm")
             val ev = JSONObject().put("k", "blob").put("from", from).put("name", name).put("mid", inc.mid)
-                .put("kind", kind).put("dur", body.optInt("dur")).put("ts", inc.ts)
+                .put("kind", kind).put("dur", body.optInt("dur")).put("via", inc.via).put("ts", inc.ts)
             if (sink == null && shouldNotify(from)) {
                 notifyMessage(from, name, if (kind == "img") "\uD83D\uDCF7 Photo" else "\uD83C\uDFA4 Voice note", from)
             }
@@ -982,16 +1111,24 @@ class MeshService : Service() {
         directory.values.filter { now - it.last < 15 * 60 * 1000L && it.num.isNotEmpty() }.sortedBy { it.hp }.forEach { pr ->
             val kn = known[pr.num]
             val conflict = kn != null && pr.pk.isNotEmpty() && kn.pk != pr.pk
+            var viaBt = false
+            var viaWifi = false
+            for ((ep, nid) in neighbors) {
+                if (nid == pr.id) { if (ep.startsWith("lan:")) viaWifi = true else viaBt = true }
+            }
+            val rm = routes[pr.id]?.let { mediumOf(it.ep) } ?: ""
+            val anyBt = viaBt || now - pr.btSeen < 60000 || (!viaBt && !viaWifi && rm == "bt")
+            val anyWf = viaWifi || (!viaBt && !viaWifi && rm == "wifi")
             arr.put(
                 JSONObject().put("id", pr.id).put("num", pr.num).put("name", pr.name).put("hp", pr.hp)
-                    .put("near", neighbors.containsValue(pr.id)).put("av", pr.av)
+                    .put("near", neighbors.containsValue(pr.id)).put("bt", anyBt).put("wifi", anyWf).put("btc", viaBt).put("wfc", viaWifi).put("av", pr.av)
                     .put("conflict", conflict).put("key", kn != null)
                     .put("age", (now - pr.last) / 1000)
             )
         }
         emit(
             JSONObject().put("k", "peers").put("list", arr).put("n", neighbors.size).put("running", true)
-                .put("lowBatt", lowBatt)
+                .put("lowBatt", lowBatt).put("nbt", btCount()).put("nwf", neighbors.size - btCount())
         )
     }
 
@@ -1028,9 +1165,11 @@ class MeshService : Service() {
         override fun run() {
             if (lanOn) {
                 lan?.broadcastHello()
+                lanTicks++
+                if (lanTicks % 15 == 0) lan?.sweep()
                 val now = System.currentTimeMillis()
                 for ((ep, t) in lanSeen) {
-                    if (now - t > 30000) {
+                    if (now - t > 10000) {
                         lanSeen.remove(ep)
                         neighbors.remove(ep)
                         routes.entries.removeAll { it.value.ep == ep }
@@ -1039,7 +1178,7 @@ class MeshService : Service() {
                     }
                 }
             }
-            h.postDelayed(this, 8000)
+            h.postDelayed(this, 3000)
         }
     }
 
@@ -1074,14 +1213,84 @@ class MeshService : Service() {
         }
     }
 
+    fun setBt(on: Boolean) {
+        btOn = on
+        p.edit().putBoolean("bt", on).apply()
+        if (on) {
+            startNearby()
+        } else {
+            try {
+                client.stopAdvertising()
+                client.stopDiscovery()
+                client.stopAllEndpoints()
+            } catch (_: Exception) {}
+            for (ep in neighbors.keys.toList()) if (mediumOf(ep) == "bt") neighbors.remove(ep)
+            pending.clear()
+            routes.entries.removeAll { mediumOf(it.value.ep) == "bt" }
+            updateNotif()
+            schedulePeers()
+        }
+    }
+
     fun isLan(): Boolean = lanOn
 
-    /** Own messages still waiting for an ack are offered again once a minute (Wi-Fi packets can be lost). */
+    /**
+     * Own messages that are still not acknowledged are offered again with growing gaps
+     * (8 s, 16 s, 32 s ... up to 2 min), on the link the user chose or, if it is gone, the other one.
+     */
     private fun resendOwn() {
         val now = System.currentTimeMillis()
         val copy = synchronized(store) { ArrayList(store) }
         for (o in copy) {
-            if (o.optString("s") == nodeId && now - o.optLong("sa") < 30 * 60 * 1000L) forward(o, null)
+            if (o.optString("s") != nodeId) continue
+            val born = o.optLong("sa")
+            if (now - born > 10 * 60 * 1000L) continue
+            val rc = o.optInt("rc", 0)
+            val gap = minOf(8000L shl minOf(rc, 4), 120000L)
+            if (now - o.optLong("lr", born) < gap) continue
+            val usedM = forwardPref(o, o.optString("pv", "bt"))
+            if (usedM.isNotEmpty()) {
+                o.put("lr", now).put("rc", rc + 1)
+                emit(JSONObject().put("k", "relayed").put("mid", o.optString("i")).put("via", usedM))
+            }
+        }
+    }
+
+    /** Bluetooth: look for phones again right away after a link drops or fails. */
+    private val rediscoverRun = Runnable {
+        if (btOn) {
+            try { client.stopDiscovery() } catch (_: Exception) {}
+            startDiscovery()
+            startAdvertising()
+        }
+    }
+
+    private fun scheduleRediscover() {
+        h.removeCallbacks(rediscoverRun)
+        h.postDelayed(rediscoverRun, 800)
+    }
+
+    /** With no Bluetooth link we search every 10 s; with links we refresh once a minute. */
+    private val btTick = object : Runnable {
+        override fun run() {
+            btTicks++
+            if (btOn) {
+                startAdvertising()
+                if (btCount() == 0) {
+                    try { client.stopDiscovery() } catch (_: Exception) {}
+                    startDiscovery()
+                } else if (btTicks % 6 == 0) {
+                    startDiscovery()
+                }
+            }
+            h.postDelayed(this, 10000)
+        }
+    }
+
+    private val pendTick = object : Runnable {
+        override fun run() {
+            resendOwn()
+            h.postDelayed(this, 8000)
         }
     }
 
@@ -1090,11 +1299,7 @@ class MeshService : Service() {
             tick++
             readBattery()
             sendHelloAll()
-            if (tick % 3 == 0) {
-                try { client.stopDiscovery() } catch (_: Exception) {}
-                startDiscovery()
-            }
-            if (tick % 2 == 0) resendOwn()
+            startAdvertising()
             val now = System.currentTimeMillis()
             for ((k, v) in incoming) if (now - v.born > 5 * 60 * 1000L) incoming.remove(k)
             for ((k, v) in rate) if (now - v[0] > 5 * 60 * 1000L) rate.remove(k)
@@ -1108,24 +1313,61 @@ class MeshService : Service() {
     private fun signal(op: String, dst: String) {
         val o = base("call", dst, MAX_TTL).put("o", op).put("pk", crypto.pubB64).put("cid", callCid)
         markSeen(o.getString("i"))
-        forward(o, null)
+        forwardPref(o, callVia)
     }
 
     fun callJson(): String = JSONObject().put("k", "call").put("state", callState)
-        .put("num", callNum).put("name", callName).toString()
+        .put("num", callNum).put("name", callName).put("via", callVia).toString()
 
     private fun emitCall(state: String = callState, reason: String = "", dur: Long = 0) {
-        val o = JSONObject().put("k", "call").put("state", state).put("num", callNum).put("name", callName)
+        val o = JSONObject().put("k", "call").put("state", state).put("num", callNum).put("name", callName).put("via", callVia)
         if (reason.isNotEmpty()) o.put("reason", reason)
         if (dur > 0) o.put("dur", dur)
         emit(o)
     }
 
-    fun startCall(toNum: String) {
+    /** Caller side: leave a "you missed my call" note that is delivered when the other phone is back. */
+    private fun sendMissedCall(toNum: String) {
+        val now = System.currentTimeMillis()
+        val k = known[toNum]
+        if (k == null) {
+            addWait(JSONObject().put("kind", "mc").put("num", toNum).put("via", callVia).put("ts", now))
+            return
+        }
+        sendMissedTo(k, now, callVia)
+    }
+
+    private fun sendMissedTo(k: Known, ts: Long, pv: String) {
+        val key = crypto.shared(k.pk) ?: return
+        val body = JSONObject().put("n", num).put("nm", nm).put("mc", true)
+        val e = Base64.encodeToString(crypto.seal(key, body.toString().toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        val mid = randomHex(8)
+        val o = JSONObject().put("t", "msg").put("i", mid).put("s", nodeId).put("d", k.id)
+            .put("ttl", MAX_TTL).put("hp", 0).put("pk", crypto.pubB64).put("e", e).put("ts", ts).put("pv", pv)
+        markSeen(mid)
+        addStore(o)
+        forwardPref(o, pv)
+    }
+
+    private fun notifyMissed(n: String, name: String) {
+        val title = if (name.isNotEmpty()) name else n
+        val nn = NotificationCompat.Builder(this, CH_MSG)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("Missed call")
+            .setContentText(title)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openIntent(n))
+            .build()
+        try { getSystemService(NotificationManager::class.java).notify(300 + (n.hashCode() and 0xFFFF), nn) } catch (_: Exception) {}
+    }
+
+    fun startCall(toNum: String, via: String) {
         h.post {
             if (callState != "idle" || toNum.isEmpty() || toNum == num || vnOn) return@post
             callState = "out"; callNum = toNum; callPeerId = ""; callName = ""; callPk = ""
             callCid = randomHex(4)
+            callVia = if (via == "wifi") "wifi" else "bt"
             ringStart = System.currentTimeMillis()
             fgs(true)
             emitCall()
@@ -1158,7 +1400,7 @@ class MeshService : Service() {
         }
     }
 
-    private fun onCallSignal(o: JSONObject, src: String) {
+    private fun onCallSignal(o: JSONObject, src: String, via: String) {
         val n = o.optString("n")
         val name = o.optString("nm")
         val pk = o.optString("pk")
@@ -1169,7 +1411,7 @@ class MeshService : Service() {
                 if (!bind(n, src, pk, name)) return
                 when {
                     callState == "idle" -> {
-                        callState = "in"; callPeerId = src; callNum = n; callName = name; callPk = pk; callCid = cid
+                        callState = "in"; callPeerId = src; callNum = n; callName = name; callPk = pk; callCid = cid; callVia = via
                         startRing()
                         notifyIncoming(n, name)
                         emitCall()
@@ -1254,8 +1496,14 @@ class MeshService : Service() {
         stopAudio()
         stopRing()
         cancelNotif(3)
+        val wasOut = callState == "out"
         callState = "idle"
         emitCall("idle", reason, dur)
+        if (wasOut && (reason == "noanswer" || reason == "ended") && callNum.isNotEmpty()) sendMissedCall(callNum)
+        if (reason == "missed") {
+            lastMissed[callNum] = System.currentTimeMillis()
+            notifyMissed(callNum, callName)
+        }
         callPeerId = ""; callStartedAt = 0; vkey = null; callPk = ""
         fgs(false)
     }
@@ -1329,6 +1577,7 @@ class MeshService : Service() {
 
         rxQueue.clear()
         ctr = 0
+        lastUsed = ""
         audioOn = true
         val peer = callPeerId
         val srcBytes = hexToBytes(nodeId)
@@ -1365,7 +1614,11 @@ class MeshService : Service() {
                     System.arraycopy(dstBytes, 0, out, 7, 4)
                     System.arraycopy(iv, 4, out, 11, 4)
                     System.arraycopy(ct, 0, out, HDR, ct.size)
-                    forwardBytes(peer, out, null)
+                    val um = fwd(peer, out, null, callVia)
+                    if (um.isNotEmpty() && um != lastUsed) {
+                        lastUsed = um
+                        emit(JSONObject().put("k", "calllink").put("via", um))
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -1655,7 +1908,7 @@ class MeshService : Service() {
         val s = sink
         if (s != null) {
             try { s(o.toString()) } catch (_: Exception) {}
-        } else if (k == "msg" || k == "ack" || k == "relayed" || k == "blob" || k == "chmsg" || k == "sos" ||
+        } else if (k == "msg" || k == "ack" || k == "relayed" || k == "blob" || k == "chmsg" || k == "sos" || k == "missed" ||
             (k == "call" && o.optString("reason") == "missed")
         ) {
             persist(this, o)

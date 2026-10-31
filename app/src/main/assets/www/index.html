@@ -171,11 +171,24 @@ select.inp{width:auto;display:inline-block;padding:8px 10px}
 .kv:last-child{border-bottom:0}
 .btnrow{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 .tab{font-size:10.5px}
+
+/* Bluetooth / Wi-Fi sections */
+#modebar{flex:none;background:var(--top);padding:0 calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left))}
+#modebar:empty{display:none}
+.modes{display:flex;gap:8px;max-width:520px;margin:0 auto}
+.mode{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:14px;padding:10px 6px;font-weight:800;font-size:13px;color:#fff;background:rgba(255,255,255,.12);cursor:pointer;position:relative}
+.mode svg{width:18px;height:18px;flex:none}
+.mode.on.bt{background:#2F6FDE}
+.mode.on.wifi{background:#1F9D6B}
+.mode .cnt{font-style:normal;background:rgba(0,0,0,.28);border-radius:999px;padding:1px 7px;font-size:11px}
+.mode .dot2{position:absolute;top:-5px;inset-inline-end:-2px;background:var(--bad);color:#fff;border-radius:999px;min-width:18px;height:18px;font-style:normal;font-size:11px;display:grid;place-items:center;padding:0 4px}
+.warn.fo{background:#E3A400}
 </style>
 </head>
 <body>
 <div id="app">
   <header class="top" id="top"></header>
+  <div id="modebar"></div>
   <main id="main"></main>
   <div id="foot"></div>
 </div>
