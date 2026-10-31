@@ -22,11 +22,16 @@ try{ if(window.AndroidNative && AndroidNative.getInsets){ var v=String(AndroidNa
   --shadow:0 2px 4px rgba(10,40,35,.06),0 10px 24px rgba(10,40,35,.09);
   --safe-top:0px;--safe-bottom:0px;--safe-left:0px;--safe-right:0px;
 }
-@media (prefers-color-scheme:dark){:root{
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
   --bg:#0C1513;--card:#15221F;--ink:#E8F2EF;--dim:#92A8A2;--line:#27403A;
   --pri:#2DB596;--accent:#F2B91E;--ok:#4FD39B;--bad:#FF6B7B;--top:#061F1C;--me:#1B4A3F;
   --shadow:0 2px 6px rgba(0,0,0,.45);
 }}
+:root[data-theme="dark"]{
+  --bg:#0C1513;--card:#15221F;--ink:#E8F2EF;--dim:#92A8A2;--line:#27403A;
+  --pri:#2DB596;--accent:#F2B91E;--ok:#4FD39B;--bad:#FF6B7B;--top:#061F1C;--me:#1B4A3F;
+  --shadow:0 2px 6px rgba(0,0,0,.45);
+}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%}
 body{background:var(--bg);color:var(--ink);font:15px/1.4 'Inter','Naskh',system-ui,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
@@ -121,6 +126,51 @@ main{flex:1;overflow-y:auto;padding:12px calc(12px + var(--safe-right)) 16px cal
 #toast{position:fixed;left:50%;bottom:calc(90px + var(--safe-bottom));transform:translateX(-50%) translateY(20px);background:#12211E;color:#fff;padding:10px 16px;border-radius:14px;font-size:14px;opacity:0;pointer-events:none;transition:.25s;z-index:80;max-width:86%;text-align:center}
 #toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
 h2.sec{font-size:13px;color:var(--dim);text-transform:uppercase;letter-spacing:.5px;margin:14px 4px 6px}
+
+/* v2 additions */
+.b .who{display:block;font-size:12px;color:var(--pri);margin-bottom:2px}
+.b .q{border-inline-start:3px solid var(--pri);background:rgba(0,0,0,.06);border-radius:8px;padding:4px 8px;margin-bottom:4px;font-size:12.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.b .pic{display:block;max-width:100%;max-height:260px;border-radius:12px;background:var(--line);min-width:120px;min-height:80px;object-fit:cover}
+.b .vn{display:flex;align-items:center;gap:10px;min-width:150px}
+.vnb{width:38px;height:38px;border-radius:50%;border:0;background:var(--pri);color:#fff;display:grid;place-items:center;flex:none;cursor:pointer}
+.vnb svg{width:18px;height:18px}
+.vbar{flex:1;height:4px;border-radius:2px;background:var(--line)}
+.replybar{display:flex;align-items:center;gap:8px;padding:6px 14px;background:var(--card);border-top:1px solid var(--line);font-size:13px;color:var(--dim)}
+.replybar .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-inline-start:3px solid var(--pri);padding-inline-start:8px}
+.compose .circ.ghost{flex:none}
+.compose.rec{align-items:center}
+.dotr{width:12px;height:12px;border-radius:50%;background:var(--bad);animation:bl 1s infinite}
+@keyframes bl{50%{opacity:.25}}
+.sosbtn{width:100%;border:0;border-radius:18px;padding:16px;background:var(--bad);color:#fff;font-weight:800;font-size:17px;cursor:pointer;box-shadow:var(--shadow)}
+.ovl.sosov{background:#7A0F1B;z-index:70}
+.ovl.sosov h2{font-size:30px}
+.lockov{z-index:90}
+.dots{display:flex;gap:14px;margin:10px 0 24px;direction:ltr}
+.dots i{width:14px;height:14px;border-radius:50%;border:2px solid #fff;display:block}
+.dots i.on{background:#fff}
+.lockov .pad{max-width:300px}
+.lockov .k{background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.2);box-shadow:none}
+.swr{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
+.sws{width:34px;height:34px;border-radius:50%;border:3px solid transparent;cursor:pointer}
+.sws.on{border-color:var(--ink)}
+.seg{display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.seg button{flex:1;border:0;background:transparent;padding:9px;font-weight:700;color:var(--dim);cursor:pointer}
+.seg button.on{background:var(--pri);color:#fff}
+select.inp{width:auto;display:inline-block;padding:8px 10px}
+.warn{background:var(--accent);color:#1b1500;border-radius:14px;padding:10px 12px;margin-bottom:10px;font-size:13px;font-weight:600}
+.warn .btn{background:#1b1500;color:#fff;margin-top:8px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.chipb{border:1px solid var(--line);background:var(--bg);border-radius:999px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}
+.meter{height:10px;border-radius:5px;background:var(--line);overflow:hidden;margin:8px 0}
+.meter i{display:block;height:100%;background:var(--ok)}
+#view{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:60;display:none;align-items:center;justify-content:center}
+#view.on{display:flex}
+#view img{max-width:100%;max-height:100%}
+.lst .row{cursor:default}
+.kv{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line);font-size:14px}
+.kv:last-child{border-bottom:0}
+.btnrow{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.tab{font-size:10.5px}
 </style>
 </head>
 <body>
@@ -131,6 +181,9 @@ h2.sec{font-size:13px;color:var(--dim);text-transform:uppercase;letter-spacing:.
 </div>
 <div class="sheet" id="sheet"></div>
 <div class="ovl" id="call"></div>
+<div class="ovl sosov" id="sos"></div>
+<div id="view"></div>
+<div class="ovl lockov" id="lock"></div>
 <div id="toast"></div>
 <script src="app.js"></script>
 </body>

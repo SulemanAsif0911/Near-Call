@@ -1,27 +1,29 @@
-# NearCall
+# NearCall v2
 
-Offline chat and calls over Bluetooth / Wi-Fi Direct. No SIM, no internet.
-Same app format as your other APKs: native Kotlin shell + WebView UI in `app/src/main/assets/www`.
+Offline chat and calls over Bluetooth and Wi-Fi / hotspot. No SIM, no internet.
+Native Kotlin shell + WebView UI (`app/src/main/assets/www`), same format as your other APKs.
 
-## Build the APK (GitHub Actions, like your other apps)
-1. Create a new GitHub repo and upload everything in this folder (keep `.github/workflows/build.yml`).
-2. Open the Actions tab, run "Build NearCall APK" (or just push).
-3. Download the `NearCall-apk` artifact, unzip, install `app-release.apk` on two phones.
-
-## Test it
-- Install on 2 phones, allow Bluetooth / Nearby devices, microphone and notifications.
-- Create a name and 11-digit number on each. Keep the phones within a few metres at first.
-- People tab shows who is nearby. Tap to chat or call, or type a number in Dial.
-- With 3 phones in a line (A - B - C, A and C out of range of each other), A can message C through B.
+## Build
+Upload everything (keep `.github/workflows/main.yml`), run the "Build NearCall APK" action,
+download `NearCall.apk` from the run's artifacts or the Releases page.
 
 ## Files
-- `MeshService.kt`  mesh node: connections, flooding + learned routes, store-and-forward, calls, voice
+- `MeshService.kt`  the mesh node: Bluetooth (Nearby), encryption, routing, files, channels, SOS, calls, voice notes
+- `LanLink.kt`      Wi-Fi / hotspot link (UDP on the shared network), bridged into the same mesh
+- `Crypto.kt`       end-to-end encryption (ECDH + AES-GCM), number pinning keys
 - `MainActivity.kt` WebView shell and the `AndroidNative` bridge
 - `assets/www/`     the UI (index.html, app.js), Inter + Naskh fonts, English/Urdu
 
-## Known limits (v1)
+## Test plan
+1. Two phones, a few metres apart: pair up, send text, a photo, a voice note, place a call.
+2. Three phones in a line (A - B - C, A and C out of Bluetooth range): A messages C through B.
+3. Hotspot: one phone turns on its hotspot, the others join that Wi-Fi (no internet needed). They link over Wi-Fi.
+4. Turn off a phone, send it a message, turn it back on: the message is delivered when it returns.
+
+## Known limits
 - Android only; needs Google Play Services (Nearby Connections).
-- Messages are encrypted per Bluetooth link by Nearby, but relays can read them. End-to-end encryption is the next step.
-- Voice is best on 1-2 hops. Each phone keeps at most 6 links.
-- Two phones choosing the same number both receive its messages (the app warns when it sees a duplicate).
-- Not tested on real devices yet: expect to fix small things on first run.
+- Channels are open (anyone who knows the name can read). Direct chats, photos, voice notes and calls are end-to-end encrypted.
+- A number is pinned to the first phone seen using it. If a friend reinstalls, tap "Trust new device".
+- Voice is best over 1 to 2 hops. Bluetooth links per phone are capped at 6; Wi-Fi links are separate.
+- Wi-Fi link needs phones on the same network. Some public Wi-Fi blocks phone-to-phone traffic (client isolation); a phone hotspot does not.
+- Not yet tested on real devices.
