@@ -334,6 +334,21 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface fun reconnect() { MeshService.instance?.reconnectNow() }
 
+        @JavascriptInterface fun setNearby(on: Boolean) {
+            prefs().edit().putBoolean("nb", on).apply()
+            MeshService.instance?.setNearby(on)
+        }
+
+        @JavascriptInterface fun openBluetooth() {
+            runOnUiThread {
+                try {
+                    startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                } catch (e: Exception) {
+                    startActivity(Intent(Settings.ACTION_SETTINGS))
+                }
+            }
+        }
+
         @JavascriptInterface fun setBt(on: Boolean) {
             prefs().edit().putBoolean("bt", on).apply()
             MeshService.instance?.setBt(on)

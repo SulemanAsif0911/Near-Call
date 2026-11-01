@@ -12,7 +12,7 @@ const MOCK = {
   send() {}, sendFile() {}, joinChannel() {}, leaveChannel() {}, sendChannel() {}, sos() {}, ping() {}, block() {}, trust() {},
   call() {}, accept() {}, reject() {}, end() {}, mute() {}, speaker() {},
   vnStart: () => true, vnStop: () => '{"ok":true,"id":"mockvn","dur":3}', vnCancel() {}, vnPlay() {}, vnStopPlay() {}, pickImage() {},
-  setRelay() {}, setLan() {}, setBt() {}, reconnect() {}, setNotify() {}, secure() {}, copy() {}, backup() {}, restore() {}, shareApk() {},
+  setRelay() {}, setLan() {}, setBt() {}, reconnect() {}, setNearby() {}, openBluetooth() {}, setNotify() {}, secure() {}, copy() {}, backup() {}, restore() {}, shareApk() {},
   openHotspot() {}, openWifi() {}, batteryOk: () => true, batterySettings() {}, getInsets: () => '0,0,0,0'
 };
 const N = window.AndroidNative || MOCK;
@@ -20,7 +20,7 @@ const N = window.AndroidNative || MOCK;
 /* ---- storage ---- */
 const KEY = 'nc:v2';
 const DEF = () => ({ me: null, lang: 'en', theme: 'auto', contacts: {}, chats: {}, ch: {}, unread: {}, calls: [], names: {}, avs: {},
-  muted: {}, blocked: {}, quiet: { on: false, s: 22, e: 7 }, relay: true, lan: true, btl: true, mode: 'bt', cts: null, pin: '', salt: '' });
+  muted: {}, blocked: {}, quiet: { on: false, s: 22, e: 7 }, relay: true, lan: true, btl: true, nbl: true, mode: 'bt', cts: null, pin: '', salt: '' });
 let DB = Object.assign(DEF(), (() => {
   try { return JSON.parse(localStorage.getItem(KEY) || localStorage.getItem('nc:v1') || '{}'); } catch (e) { return {}; }
 })());
@@ -100,6 +100,11 @@ function hopTxt(p) {
   if (!p.near) return p.hp + ' ' + tr(p.hp === 1 ? 'hop' : 'hops', 'ہاپ');
   const via = [p.bt ? 'Bluetooth' : '', p.wifi ? 'Wi-Fi' : ''].filter(Boolean).join(' + ');
   return tr('Direct', 'براہ راست') + (via ? ' · ' + via : '');
+}
+function linkState(p) {
+  if (!p) return tr('not in range now', 'ابھی رینج میں نہیں');
+  const f = (conn, any) => conn ? '✓' : (any ? '…' : '✗');
+  return '🔵 ' + f(p.btc, p.bt) + ' · 📶 ' + f(p.wfc, p.wifi) + (p.near ? '' : ' · ' + p.hp + ' ' + tr('hops', 'ہاپ'));
 }
 function reach(p) {
   if (!p) return tr('not in range now', 'ابھی رینج میں نہیں');
@@ -270,6 +275,7 @@ function startNative() {
   N.setRelay(!!DB.relay);
   N.setLan(!!DB.lan);
   N.setBt(DB.btl !== false);
+  N.setNearby(DB.nbl !== false);
   syncNotify();
   Object.keys(DB.ch).forEach(c => N.joinChannel(c));
   Object.keys(DB.blocked).forEach(n => { if (DB.blocked[n]) N.block(n, true); });
@@ -525,6 +531,9 @@ function viewSettings() {
 
     '<div class="card"><h3>' + tr('Links', 'لنکس') + '</h3>' +
     '<label class="sw"><span><b>🔵 Bluetooth</b><br><span class="hint">' + tr('Its own chats, calls and contacts. Range about 10 to 30 m. Connected: ', 'اس کی اپنی چیٹس، کالیں اور رابطے۔ رینج تقریباً 10 سے 30 میٹر۔ منسلک: ') + LINK.bt + '</span></span><input type="checkbox" data-a="btl" ' + (DB.btl !== false ? 'checked' : '') + '></label>' +
+    '<label class="sw"><span><b>' + tr('Auto-discovery (Nearby)', 'آٹو ڈسکوری (Nearby)') + '</b><br><span class="hint">' + tr('Finds new phones by itself. Google runs this part and it may use Wi-Fi underneath, so a Wi-Fi change can interrupt it. Paired phones (below) do not depend on it.', 'نئے فون خود ڈھونڈتا ہے۔ یہ حصہ گوگل چلاتا ہے اور اندر سے وائی فائی بھی استعمال کر سکتا ہے، اس لیے وائی فائی بدلنے پر رک سکتا ہے۔ نیچے والے جوڑا بنائے گئے فون اس پر منحصر نہیں۔') + '</span></span><input type="checkbox" data-a="nbl" ' + (DB.nbl !== false ? 'checked' : '') + '></label>' +
+    '<p class="hint">' + tr('For the most stable Bluetooth link, pair your phones once in Android Bluetooth settings. NearCall then connects to them directly in about a second, does not use Wi-Fi at all, and reconnects by itself.', 'سب سے مستحکم بلوٹوتھ لنک کے لیے اپنے فونز کو ایک بار اینڈرائیڈ بلوٹوتھ سیٹنگز میں جوڑا بنائیں۔ پھر NearCall تقریباً ایک سیکنڈ میں سیدھا جڑ جاتا ہے، وائی فائی بالکل استعمال نہیں کرتا اور خود دوبارہ جڑتا ہے۔') + '</p>' +
+    '<div class="btnrow" style="margin-bottom:8px"><button class="btn sm" data-a="btsettings">' + tr('Pair phones (Bluetooth settings)', 'فون جوڑیں (بلوٹوتھ سیٹنگز)') + '</button></div>' +
     '<label class="sw"><span><b>📶 Wi-Fi / Hotspot</b><br><span class="hint">' + tr('Its own chats, calls and contacts. Faster and reaches further when phones share a hotspot or Wi-Fi. Connected: ', 'اس کی اپنی چیٹس، کالیں اور رابطے۔ جب فونز ایک ہاٹ اسپاٹ یا وائی فائی پر ہوں تو تیز اور دور تک۔ منسلک: ') + LINK.wifi + '</span></span><input type="checkbox" data-a="lan" ' + (DB.lan ? 'checked' : '') + '></label>' +
     '<p class="hint">' + tr('If one link drops, your messages and calls move to the other one automatically and come back when it returns.', 'اگر ایک لنک ٹوٹ جائے تو آپ کے پیغام اور کالیں خود بخود دوسرے لنک پر چلی جاتی ہیں اور واپس آنے پر لوٹ آتی ہیں۔') + '</p></div>' +
 
@@ -568,7 +577,7 @@ function renderChat() {
   if (ch && !DB.ch[chName(k)]) DB.ch[chName(k)] = [];
   DB.unread[ukey(k)] = 0; save();
   const sub = ch ? tr('Open channel · anyone who knows the name can read', 'اوپن چینل · نام جاننے والا کوئی بھی پڑھ سکتا ہے')
-    : esc(k) + ' · ' + MV[DB.mode] + ' · ' + reach(p);
+    : esc(k) + ' · ' + linkState(p);
   topbar(title(k), sub,
     '<button class="ib" data-a="back"><span class="flip">' + IC.back + '</span></button>',
     (ch ? '' : '<button class="ib" data-a="call" data-v="' + esc(k) + '">' + IC.phone + '</button>') + '<button class="ib" data-a="menu">' + IC.dots + '</button>');
@@ -724,7 +733,7 @@ function joinSheet() {
 }
 function netSheet() {
   let n = {}; try { n = JSON.parse(N.netInfo() || '{}'); } catch (e) {}
-  const nb = (n.neighbors || []).map(x => '<div class="kv"><span>' + esc(x.name || x.num || x.id) + '</span><span class="chip ' + (x.via === 'wifi' ? 'on' : '') + '">' + (x.via === 'wifi' ? 'Wi-Fi' : 'Bluetooth') + ' · ' + (x.age == null ? '' : x.age + 's') + '</span></div>').join('');
+  const nb = (n.neighbors || []).map(x => '<div class="kv"><span>' + esc(x.name || x.num || x.id) + '</span><span class="chip ' + (x.via === 'wifi' ? 'on' : '') + '">' + (x.kind === 'paired' ? tr('Bluetooth (paired)', 'بلوٹوتھ (جوڑا بنایا)') : x.kind === 'nearby' ? tr('Bluetooth (auto)', 'بلوٹوتھ (آٹو)') : 'Wi-Fi') + ' · ' + (x.age == null ? '' : x.age + 's') + '</span></div>').join('');
   openSheet('<h3>' + tr('Network view', 'نیٹ ورک ویو') + '</h3>' +
     '<div class="kv"><span>' + tr('Direct links', 'براہ راست لنک') + '</span><b>' + (n.neighbors || []).length + '</b></div>' +
     '<div class="kv"><span>' + tr('Phones seen', 'نظر آنے والے فون') + '</span><b>' + (n.peers || 0) + '</b></div>' +
@@ -787,6 +796,7 @@ document.addEventListener('change', e => {
     case 'relay': DB.relay = el.checked; save(); N.setRelay(DB.relay); break;
     case 'lan': DB.lan = el.checked; save(); N.setLan(DB.lan); break;
     case 'btl': DB.btl = el.checked; save(); N.setBt(DB.btl); break;
+    case 'nbl': DB.nbl = el.checked; save(); N.setNearby(DB.nbl); break;
     case 'qon': DB.quiet.on = el.checked; save(); syncNotify(); break;
     case 'qs': DB.quiet.s = parseInt(el.value, 10); save(); syncNotify(); break;
     case 'qe': DB.quiet.e = parseInt(el.value, 10); save(); syncNotify(); break;
@@ -888,6 +898,7 @@ function act(a, v) {
     case 'perm': N.requestPerms(); break;
     case 'battery': N.batterySettings(); break;
     case 'hotspot': N.openHotspot(); break;
+    case 'btsettings': N.openBluetooth(); break;
     case 'wifi': N.openWifi(); break;
     case 'startsvc': startNative(); break;
     case 'stopsvc': N.stop(); RUN = false; PEERS = []; NEAR = 0; render(); break;

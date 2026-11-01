@@ -1,4 +1,4 @@
-# NearCall v3.1
+# NearCall v3.2
 
 Offline chat and calls over Bluetooth and Wi-Fi / hotspot. No SIM, no internet.
 Native Kotlin shell + WebView UI (`app/src/main/assets/www`), same format as your other APKs.
@@ -37,6 +37,17 @@ download `NearCall.apk` from the run's artifacts or the Releases page.
 - Unacknowledged messages retry after 3 s, 6 s, 12 s, 24 s, 48 s, then every minute, on every link, and are pushed the moment a new link appears.
 - Either phone can start a Bluetooth connection (no waiting for the higher id). "Reconnect now" buttons force a fresh search.
 - Network view shows each link and how many seconds ago it was last heard.
+
+## Independent links (v3.2)
+- Three link types, each with its own connection, heartbeat and reconnect logic:
+  1. Wi-Fi / hotspot (UDP) - `LanLink.kt`
+  2. Direct Bluetooth to PAIRED phones (RFCOMM) - `RfLink.kt`. Does not use Wi-Fi or Google Nearby at all.
+  3. Bluetooth auto-discovery (Google Nearby) - may use Wi-Fi underneath; can be switched off in Settings.
+- Pair phones once in Android Bluetooth settings (Settings > Links > "Pair phones") for the most stable Bluetooth link.
+- When a person is reachable on several links, every packet goes on all of them; the receiver drops duplicates.
+  If one link disappears the others carry on untouched.
+- A Bluetooth on/off change only restarts the Bluetooth links; a Wi-Fi change only restarts the Wi-Fi link.
+- The chat header shows each link on its own: "🔵 ✓ · 📶 ✗".
 
 ## Known limits
 - Android only; needs Google Play Services (Nearby Connections).

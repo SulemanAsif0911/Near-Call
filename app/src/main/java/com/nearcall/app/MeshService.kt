@@ -197,6 +197,8 @@ class MeshService : Service() {
     @Volatile private var callVia = "bt"
     @Volatile private var lastUsed = ""
     private var lan: LanLink? = null
+    private var rf: RfLink? = null
+    @Volatile private var nbOn = true
     private val lanSeen = ConcurrentHashMap<String, Long>()
     @Volatile private var lanOn = true
     private var peersPending = false
@@ -251,11 +253,21 @@ class MeshService : Service() {
             { ip, id -> h.post { onLanHello(ip, bytesToHex(id, 0, 4)) } }
         )
         if (lanOn) lan?.start()
-        val f = IntentFilter()
-        f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
-        f.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
-        f.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
-        try { ContextCompat.registerReceiver(this, stateRx, f, ContextCompat.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
+        rf = RfLink(
+            hexToBytes(nodeId),
+            { ep, id -> h.post { onRfUp(ep, bytesToHex(id, 0, 4)) } },
+            { ep, b -> h.post { handleBytes(ep, b) } },
+            { ep -> h.post { onRfDown(ep) } }
+        )
+        if (btOn) rf?.start()
+        val fb = IntentFilter()
+        fb.addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        val fw = IntentFilter()
+        fw.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+        fw.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
+        try { ContextCompat.registerReceiver(this, btStateRx, fb, ContextCompat.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
+        try { ContextCompat.registerReceiver(this, wifiStateRx, fw, ContextCompat.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
+        h.postDelayed(rfTick, 2000)
         h.postDelayed(lanTick, 3000)
         h.postDelayed(btTick, 6000)
         h.postDelayed(pendTick, 3000)
@@ -275,7 +287,9 @@ class MeshService : Service() {
         vnOn = false
         vnPlayId = ""
         lan?.stop()
-        try { unregisterReceiver(stateRx) } catch (_: Exception) {}
+        try { unregisterReceiver(btStateRx) } catch (_: Exception) {}
+        try { unregisterReceiver(wifiStateRx) } catch (_: Exception) {}
+        rf?.stop()
         try {
             client.stopAdvertising()
             client.stopDiscovery()
@@ -292,6 +306,7 @@ class MeshService : Service() {
         av = p.getInt("av", 0)
         relay = p.getBoolean("relay", true)
         btOn = p.getBoolean("bt", true)
+        nbOn = p.getBoolean("nb", true)
     }
 
     private fun loadAll() {
@@ -343,25 +358,48 @@ class MeshService : Service() {
 
     /** Safe to call again and again: if we already advertise, Nearby just reports that and we ignore it. */
     private fun startAdvertising() {
-        if (!btOn || num.isEmpty() || !Perms.hasNearby(this)) return
+        if (!btOn || !nbOn || num.isEmpty() || !Perms.hasNearby(this)) return
         val ao = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
         client.startAdvertising(advName(), SERVICE_ID, connCb, ao).addOnFailureListener { }
     }
 
-    private val restartRun = Runnable {
-        startNearby()
-        if (lanOn) { lan?.stop(); lan?.start(); lan?.broadcastHello() }
+    /** Bluetooth was switched: only the Bluetooth links restart. Wi-Fi is left alone. */
+    private val btRestartRun = Runnable {
+        if (btOn) {
+            startNearby()
+            rf?.restart()
+        }
     }
 
-    private val stateRx = object : BroadcastReceiver() {
+    private val btStateRx = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            h.removeCallbacks(restartRun)
-            h.postDelayed(restartRun, 1500)
+            h.removeCallbacks(btRestartRun)
+            h.postDelayed(btRestartRun, 1500)
+        }
+    }
+
+    /** Wi-Fi was switched: only the Wi-Fi link restarts. Bluetooth is left alone. */
+    private val wifiRestartRun = Runnable {
+        if (lanOn) {
+            lan?.stop()
+            lan?.start()
+            lan?.broadcastHello()
+        }
+    }
+
+    private val wifiStateRx = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.action == WifiManager.WIFI_STATE_CHANGED_ACTION) {
+                h.removeCallbacks(wifiRestartRun)
+                h.postDelayed(wifiRestartRun, 1500)
+            } else if (lanOn) {
+                lan?.broadcastHello()
+            }
         }
     }
 
     private fun startDiscovery() {
-        if (!btOn) return
+        if (!btOn || !nbOn) return
         val d = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
         client.startDiscovery(SERVICE_ID, discCb, d).addOnFailureListener { }
     }
@@ -460,6 +498,10 @@ class MeshService : Service() {
             lan?.sendTo(ep.substring(4), bytes)
             return
         }
+        if (ep.startsWith("rf:")) {
+            rf?.send(ep, bytes)
+            return
+        }
         client.sendPayload(ep, Payload.fromBytes(bytes)).addOnFailureListener { }
     }
 
@@ -467,7 +509,7 @@ class MeshService : Service() {
     private fun pendingHas(id: String): Boolean = pending.values.any { it.startsWith("$id|") }
 
     private fun requestConn(rid: String, ep: String) {
-        if (!btOn || btHas(rid) || pendingHas(rid)) return
+        if (!btOn || !nbOn || btHas(rid) || pendingHas(rid)) return
         client.requestConnection(advName(), ep, connCb).addOnFailureListener { e ->
             val code = (e as? ApiException)?.statusCode
             if (code != ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) scheduleRediscover()
@@ -591,14 +633,14 @@ class MeshService : Service() {
         for (ep in neighbors.keys) send(ep, encodeJson(o))
     }
 
-    /** At most 100 control packets a minute from any one phone, so nobody can flood the mesh. */
+    /** At most 200 control packets a minute from any one phone, so nobody can flood the mesh. */
     private fun allow(src: String): Boolean {
         val now = System.currentTimeMillis()
         val r = rate.getOrPut(src) { longArrayOf(now, 0L) }
         return synchronized(r) {
             if (now - r[0] > 60000) { r[0] = now; r[1] = 0L }
             r[1] = r[1] + 1
-            r[1] <= 100
+            r[1] <= 200
         }
     }
 
@@ -1176,6 +1218,7 @@ class MeshService : Service() {
             arr.put(
                 JSONObject().put("id", id).put("num", d?.num ?: "").put("name", d?.name ?: "")
                     .put("via", if (ep.startsWith("lan:")) "wifi" else "bt")
+                    .put("kind", if (ep.startsWith("lan:")) "wifi" else if (ep.startsWith("rf:")) "paired" else "nearby")
                     .put("age", (System.currentTimeMillis() - (lastRx[ep] ?: System.currentTimeMillis())) / 1000)
             )
         }
@@ -1210,6 +1253,39 @@ class MeshService : Service() {
                     if (now - t > 6500) dropLink(ep)
                 }
             }
+            h.postDelayed(this, 3000)
+        }
+    }
+
+    private fun onRfUp(ep: String, id: String) {
+        if (id == nodeId || num.isEmpty()) {
+            rf?.close(ep)
+            return
+        }
+        lastRx[ep] = System.currentTimeMillis()
+        val prev = neighbors.put(ep, id)
+        if (prev == null) {
+            routes[id] = Route(ep, 1)
+            send(ep, encodeJson(helloPacket()))
+            flushStore(ep)
+            updateNotif()
+            schedulePeers()
+        }
+    }
+
+    private fun onRfDown(ep: String) {
+        lastRx.remove(ep)
+        if (neighbors.remove(ep) != null) {
+            routes.entries.removeAll { it.value.ep == ep }
+            updateNotif()
+            schedulePeers()
+        }
+    }
+
+    /** Every 3 s: connect to any paired phone we are not connected to (backs off by itself for phones that are away). */
+    private val rfTick = object : Runnable {
+        override fun run() {
+            if (btOn) rf?.tryConnectAll()
             h.postDelayed(this, 3000)
         }
     }
@@ -1251,7 +1327,9 @@ class MeshService : Service() {
         p.edit().putBoolean("bt", on).apply()
         if (on) {
             startNearby()
+            rf?.start()
         } else {
+            rf?.stop()
             try {
                 client.stopAdvertising()
                 client.stopDiscovery()
@@ -1260,6 +1338,26 @@ class MeshService : Service() {
             for (ep in neighbors.keys.toList()) if (mediumOf(ep) == "bt") neighbors.remove(ep)
             pending.clear()
             routes.entries.removeAll { mediumOf(it.value.ep) == "bt" }
+            updateNotif()
+            schedulePeers()
+        }
+    }
+
+    /** Switch only the automatic-discovery (Nearby) part of Bluetooth; paired direct links stay as they are. */
+    fun setNearby(on: Boolean) {
+        nbOn = on
+        p.edit().putBoolean("nb", on).apply()
+        if (on) {
+            startNearby()
+        } else {
+            try {
+                client.stopAdvertising()
+                client.stopDiscovery()
+                client.stopAllEndpoints()
+            } catch (_: Exception) {}
+            for (ep in neighbors.keys.toList()) if (!ep.startsWith("lan:") && !ep.startsWith("rf:")) neighbors.remove(ep)
+            pending.clear()
+            routes.entries.removeAll { val e = it.value.ep; !e.startsWith("lan:") && !e.startsWith("rf:") }
             updateNotif()
             schedulePeers()
         }
@@ -1299,6 +1397,7 @@ class MeshService : Service() {
             }
             rediscoverRun.run()
             startNearby()
+            rf?.retryNow()
             if (lanOn) {
                 lan?.broadcastHello()
                 lan?.sweep()
@@ -1314,7 +1413,9 @@ class MeshService : Service() {
         lastRx.remove(ep)
         lanSeen.remove(ep)
         routes.entries.removeAll { it.value.ep == ep }
-        if (wasBt) {
+        if (ep.startsWith("rf:")) {
+            rf?.close(ep)
+        } else if (wasBt) {
             try { client.disconnectFromEndpoint(ep) } catch (_: Exception) {}
             scheduleRediscover()
         }
