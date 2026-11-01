@@ -12,7 +12,7 @@ const MOCK = {
   send() {}, sendFile() {}, joinChannel() {}, leaveChannel() {}, sendChannel() {}, sos() {}, ping() {}, block() {}, trust() {},
   call() {}, accept() {}, reject() {}, end() {}, mute() {}, speaker() {},
   vnStart: () => true, vnStop: () => '{"ok":true,"id":"mockvn","dur":3}', vnCancel() {}, vnPlay() {}, vnStopPlay() {}, pickImage() {},
-  setRelay() {}, setLan() {}, setBt() {}, setNotify() {}, secure() {}, copy() {}, backup() {}, restore() {}, shareApk() {},
+  setRelay() {}, setLan() {}, setBt() {}, reconnect() {}, setNotify() {}, secure() {}, copy() {}, backup() {}, restore() {}, shareApk() {},
   openHotspot() {}, openWifi() {}, batteryOk: () => true, batterySettings() {}, getInsets: () => '0,0,0,0'
 };
 const N = window.AndroidNative || MOCK;
@@ -29,7 +29,7 @@ const save = () => { try { localStorage.setItem(KEY, JSON.stringify(DB)); } catc
 if (!DB.cts) DB.cts = { bt: Object.assign({}, DB.contacts || {}), wifi: Object.assign({}, DB.contacts || {}) };
 if (DB.mode !== 'bt' && DB.mode !== 'wifi') DB.mode = 'bt';
 const CT = m => DB.cts[m || DB.mode];
-const MV = { bt: 'Bluetooth', wifi: 'Wi-Fi' };
+const MV = { bt: 'Bluetooth', wifi: 'Wi-Fi', both: 'Bluetooth + Wi-Fi' };
 const otherOf = m => (m === 'wifi' ? 'bt' : 'wifi');
 
 const tr = (en, ur) => DB.lang === 'ur' ? ur : en;
@@ -200,7 +200,10 @@ window.onMesh = function (ev) {
 function incoming(k, via) {
   const here = isCh(k) || (via || DB.mode) === DB.mode;
   if (ui.chat === k && !ui.locked && here) { updateMsgs(); }
-  else { const u = ukey(k, via); DB.unread[u] = (DB.unread[u] || 0) + 1; scheduleRender(); }
+  else {
+    const u = ukey(k, via); DB.unread[u] = (DB.unread[u] || 0) + 1; scheduleRender();
+    if (!here) toast(tr('New message from ', 'نیا پیغام از ') + title(k) + tr(' in the ', ' — ') + MV[via] + tr(' section', ' سیکشن'));
+  }
   save();
 }
 
@@ -406,7 +409,8 @@ function render() {
   const sec = ['chats', 'dial', 'people'].includes(ui.tab);
   const fo = (sec && RUN && LINK[DB.mode] === 0 && LINK[otherOf(DB.mode)] > 0)
     ? '<div class="warn fo">⚡ ' + tr('No ' + MV[DB.mode] + ' link right now. Messages and calls are using ' + MV[otherOf(DB.mode)] + ' automatically and will switch back by themselves.',
-      MV[DB.mode] + ' لنک ابھی نہیں ہے۔ پیغام اور کالیں خود بخود ' + MV[otherOf(DB.mode)] + ' پر جا رہی ہیں اور خود ہی واپس آ جائیں گی۔') + '</div>' : '';
+      MV[DB.mode] + ' لنک ابھی نہیں ہے۔ پیغام اور کالیں خود بخود ' + MV[otherOf(DB.mode)] + ' پر جا رہی ہیں اور خود ہی واپس آ جائیں گی۔') +
+      '<br><button class="btn sm" data-a="reconnect">' + tr('Reconnect now', 'ابھی دوبارہ جوڑیں') + '</button></div>' : '';
   let html = '';
   if (ui.tab === 'chats') { topbar('NearCall', status); html = viewChats(); }
   else if (ui.tab === 'dial') { topbar(tr('Dial', 'ڈائل'), status); html = viewDial(); }
@@ -574,7 +578,8 @@ function renderChat() {
     '<br><button class="btn sm" data-a="trust" data-v="' + esc(k) + '">' + tr('Trust new device', 'نئے ڈیوائس پر بھروسہ کریں') + '</button></div>' : '') + '<div id="msgs"></div></div>';
   if (waiting) $('#main').firstChild.insertAdjacentHTML('afterbegin', '<div class="warn" style="background:var(--card);color:var(--ink);box-shadow:var(--shadow)">🕓 ' +
     tr('Not in range right now. Your messages and missed calls are kept on this phone for up to 7 days and are delivered automatically when you both connect again (Bluetooth or Wi-Fi).',
-       'ابھی رینج میں نہیں۔ آپ کے پیغام اور مس کالیں اس فون پر 7 دن تک محفوظ رہتی ہیں اور دونوں کے دوبارہ جڑتے ہی (بلوٹوتھ یا وائی فائی) خود بخود پہنچ جاتی ہیں۔') + '</div>');
+       'ابھی رینج میں نہیں۔ آپ کے پیغام اور مس کالیں اس فون پر 7 دن تک محفوظ رہتی ہیں اور دونوں کے دوبارہ جڑتے ہی (بلوٹوتھ یا وائی فائی) خود بخود پہنچ جاتی ہیں۔') +
+    '<br><button class="btn sm" style="margin-top:8px" data-a="reconnect">' + tr('Reconnect now', 'ابھی دوبارہ جوڑیں') + '</button></div>');
   renderCompose();
   updateMsgs(true);
 }
@@ -719,7 +724,7 @@ function joinSheet() {
 }
 function netSheet() {
   let n = {}; try { n = JSON.parse(N.netInfo() || '{}'); } catch (e) {}
-  const nb = (n.neighbors || []).map(x => '<div class="kv"><span>' + esc(x.name || x.num || x.id) + '</span><span class="chip ' + (x.via === 'wifi' ? 'on' : '') + '">' + (x.via === 'wifi' ? 'Wi-Fi' : 'Bluetooth') + '</span></div>').join('');
+  const nb = (n.neighbors || []).map(x => '<div class="kv"><span>' + esc(x.name || x.num || x.id) + '</span><span class="chip ' + (x.via === 'wifi' ? 'on' : '') + '">' + (x.via === 'wifi' ? 'Wi-Fi' : 'Bluetooth') + ' · ' + (x.age == null ? '' : x.age + 's') + '</span></div>').join('');
   openSheet('<h3>' + tr('Network view', 'نیٹ ورک ویو') + '</h3>' +
     '<div class="kv"><span>' + tr('Direct links', 'براہ راست لنک') + '</span><b>' + (n.neighbors || []).length + '</b></div>' +
     '<div class="kv"><span>' + tr('Phones seen', 'نظر آنے والے فون') + '</span><b>' + (n.peers || 0) + '</b></div>' +
@@ -730,7 +735,7 @@ function netSheet() {
     '<div class="kv"><span>' + tr('Wi-Fi link', 'وائی فائی لنک') + '</span><b>' + (n.lan ? tr('On', 'آن') : tr('Off', 'بند')) + '</b></div>' +
     '<div class="kv"><span>' + tr('Device ID', 'ڈیوائس آئی ڈی') + '</span><b style="direction:ltr">' + esc(n.id || '') + '</b></div>' +
     (nb ? '<h2 class="sec">' + tr('Connected to', 'منسلک') + '</h2>' + nb : '') +
-    '<div class="btnrow"><button class="btn grow" data-a="net">' + tr('Refresh', 'ریفریش') + '</button><button class="btn ghost" data-a="closesheet">' + tr('Close', 'بند') + '</button></div>');
+    '<div class="btnrow"><button class="btn grow" data-a="net">' + tr('Refresh', 'ریفریش') + '</button><button class="btn" data-a="reconnect">' + tr('Reconnect now', 'ابھی دوبارہ جوڑیں') + '</button><button class="btn ghost" data-a="closesheet">' + tr('Close', 'بند') + '</button></div>');
 }
 
 /* ---- app lock ---- */
@@ -887,6 +892,7 @@ function act(a, v) {
     case 'startsvc': startNative(); break;
     case 'stopsvc': N.stop(); RUN = false; PEERS = []; NEAR = 0; render(); break;
     case 'net': netSheet(); break;
+    case 'reconnect': N.reconnect(); toast(tr('Reconnecting Bluetooth and Wi-Fi…', 'بلوٹوتھ اور وائی فائی دوبارہ جوڑ رہے ہیں…')); break;
     case 'shareapk': N.shareApk(); break;
     case 'backup': { const o = JSON.parse(JSON.stringify(DB)); o.pin = ''; o.salt = ''; N.backup(JSON.stringify({ v: 2, db: o })); break; }
     case 'restore': N.restore(); break;

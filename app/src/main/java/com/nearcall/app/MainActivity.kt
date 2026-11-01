@@ -332,6 +332,8 @@ class MainActivity : ComponentActivity() {
             MeshService.instance?.setRelay(on)
         }
 
+        @JavascriptInterface fun reconnect() { MeshService.instance?.reconnectNow() }
+
         @JavascriptInterface fun setBt(on: Boolean) {
             prefs().edit().putBoolean("bt", on).apply()
             MeshService.instance?.setBt(on)

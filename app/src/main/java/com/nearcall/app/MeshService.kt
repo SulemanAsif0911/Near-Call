@@ -33,11 +33,13 @@ import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
 import com.google.android.gms.nearby.connection.ConnectionResolution
+import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo
 import com.google.android.gms.nearby.connection.DiscoveryOptions
 import com.google.android.gms.nearby.connection.EndpointDiscoveryCallback
@@ -189,6 +191,8 @@ class MeshService : Service() {
     private val lastMissed = ConcurrentHashMap<String, Long>()
     private var lanTicks = 0
     private var btTicks = 0
+    private val lastRx = ConcurrentHashMap<String, Long>()      // link -> last time anything arrived on it
+    private val foundEp = ConcurrentHashMap<String, String>()   // nodeId -> Bluetooth endpoint we can see
     @Volatile private var btOn = true
     @Volatile private var callVia = "bt"
     @Volatile private var lastUsed = ""
@@ -254,7 +258,8 @@ class MeshService : Service() {
         try { ContextCompat.registerReceiver(this, stateRx, f, ContextCompat.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
         h.postDelayed(lanTick, 3000)
         h.postDelayed(btTick, 6000)
-        h.postDelayed(pendTick, 8000)
+        h.postDelayed(pendTick, 3000)
+        h.postDelayed(beatTick, 2000)
         h.postDelayed(maintenance, 8000)
         emitPeers()
     }
@@ -368,14 +373,22 @@ class MeshService : Service() {
             if (rid == nodeId) return
             upsertPeer(rid, parts.getOrNull(1) ?: "", parts.getOrNull(2) ?: "", 1, "", 0)
             directory[rid]?.btSeen = System.currentTimeMillis()
+            foundEp[rid] = ep
             if (btHas(rid) || btCount() + pending.size >= MAX_NEIGHBORS) return
-            // only the higher id initiates, so two phones never request each other at once
             if (nodeId > rid) {
-                client.requestConnection(advName(), ep, connCb).addOnFailureListener { }
+                requestConn(rid, ep)
+            } else {
+                // the higher id normally starts the connection; if it has not within 3 s, we start it ourselves
+                h.postDelayed({
+                    val e = foundEp[rid]
+                    if (e != null && !btHas(rid) && !pendingHas(rid)) requestConn(rid, e)
+                }, 3000)
             }
         }
 
-        override fun onEndpointLost(ep: String) {}
+        override fun onEndpointLost(ep: String) {
+            for ((k, v) in foundEp) if (v == ep) foundEp.remove(k)
+        }
     }
 
     private val connCb = object : ConnectionLifecycleCallback() {
@@ -394,6 +407,7 @@ class MeshService : Service() {
             if (result.status.isSuccess && name != null) {
                 val parts = name.split("|")
                 neighbors[ep] = parts[0]
+                lastRx[ep] = System.currentTimeMillis()
                 upsertPeer(parts[0], parts.getOrNull(1) ?: "", parts.getOrNull(2) ?: "", 1, "", 0)
                 routes[parts[0]] = Route(ep, 1)
                 send(ep, encodeJson(helloPacket()))
@@ -406,6 +420,7 @@ class MeshService : Service() {
         }
 
         override fun onDisconnected(ep: String) {
+            lastRx.remove(ep)
             neighbors.remove(ep)
             pending.remove(ep)
             routes.entries.removeAll { it.value.ep == ep }
@@ -427,11 +442,15 @@ class MeshService : Service() {
     /** Entry point for every packet, whether it came over Bluetooth/Nearby or the Wi-Fi link. */
     private fun handleBytes(ep: String, b: ByteArray) {
         if (b.isEmpty()) return
+        val now = System.currentTimeMillis()
+        lastRx[ep] = now
+        if (ep.startsWith("lan:")) lanSeen[ep] = now
         try {
             when (b[0].toInt()) {
                 1 -> onJson(ep, JSONObject(String(b, 1, b.size - 1, Charsets.UTF_8)))
                 2 -> onVoice(ep, b)
                 3 -> onChunk(ep, b)
+                // 4 = heartbeat: lastRx above is all we need
             }
         } catch (_: Exception) {}
     }
@@ -445,6 +464,16 @@ class MeshService : Service() {
     }
 
     /** Bluetooth/Nearby links only; Wi-Fi neighbours don't use up those slots. */
+    private fun pendingHas(id: String): Boolean = pending.values.any { it.startsWith("$id|") }
+
+    private fun requestConn(rid: String, ep: String) {
+        if (!btOn || btHas(rid) || pendingHas(rid)) return
+        client.requestConnection(advName(), ep, connCb).addOnFailureListener { e ->
+            val code = (e as? ApiException)?.statusCode
+            if (code != ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) scheduleRediscover()
+        }
+    }
+
     private fun btHas(id: String): Boolean = neighbors.entries.any { !it.key.startsWith("lan:") && it.value == id }
 
     private fun btCount(): Int = neighbors.keys.count { !it.startsWith("lan:") }
@@ -488,7 +517,7 @@ class MeshService : Service() {
      *  - "any": use every link (relaying for others, acks).
      * Returns the link that was used ("bt", "wifi", "both") or "" if nothing could be sent.
      */
-    private fun fwd(dst: String, bytes: ByteArray, except: String?, pref: String): String {
+    private fun fwd(dst: String, bytes: ByteArray, except: String?, pref: String, hedge: Boolean = true): String {
         val target = resolve(dst)
         val eps = neighbors.keys.filter { it != except }
         if (eps.isEmpty()) return ""
@@ -510,13 +539,17 @@ class MeshService : Service() {
         }
         val order = listOf(pref, other(pref))
         if (target.isNotEmpty()) {
-            // 1) a direct link to the target, preferred kind first, then the other kind
-            for (m in order) {
-                val direct = eps.filter { mediumOf(it) == m && neighbors[it] == target }
-                if (direct.isNotEmpty()) {
-                    for (ep in direct) send(ep, bytes)
-                    return m
+            // 1) a direct link to the target. If both kinds exist, use both at once: a dead link is then never noticed.
+            val dp = eps.filter { mediumOf(it) == pref && neighbors[it] == target }
+            val dq = eps.filter { mediumOf(it) != pref && neighbors[it] == target }
+            if (dp.isNotEmpty() || dq.isNotEmpty()) {
+                if (hedge && dp.isNotEmpty() && dq.isNotEmpty()) {
+                    for (ep in dp + dq) send(ep, bytes)
+                    return "both"
                 }
+                val pick = if (dp.isNotEmpty()) dp else dq
+                for (ep in pick) send(ep, bytes)
+                return mediumOf(pick[0])
             }
             // 2) the route we learned
             val r = routes[target]
@@ -612,7 +645,14 @@ class MeshService : Service() {
         forward(o, from)
     }
 
+    /** The section (Bluetooth / Wi-Fi) the sender chose; falls back to the link it arrived on. */
+    private fun pvOf(o: JSONObject, via: String): String {
+        val p = o.optString("pv")
+        return if (p == "wifi") "wifi" else if (p == "bt") "bt" else via
+    }
+
     private fun deliver(o: JSONObject, src: String, via: String) {
+        val sec = pvOf(o, via)
         when (o.optString("t")) {
             "msg" -> {
                 val pk = o.optString("pk")
@@ -631,13 +671,13 @@ class MeshService : Service() {
                     if (Math.abs(ts - last) > 60000) {
                         lastMissed[from] = ts
                         notifyMissed(from, name)
-                        emit(JSONObject().put("k", "missed").put("num", from).put("name", name).put("via", via).put("ts", ts))
+                        emit(JSONObject().put("k", "missed").put("num", from).put("name", name).put("via", sec).put("ts", ts))
                     }
                     return
                 }
                 val text = body.optString("x")
                 val ev = JSONObject().put("k", "msg").put("from", from).put("name", name)
-                    .put("mid", mid).put("text", text).put("via", via).put("ts", o.optLong("ts", System.currentTimeMillis()))
+                    .put("mid", mid).put("text", text).put("via", sec).put("link", via).put("ts", o.optLong("ts", System.currentTimeMillis()))
                 val rp = body.optJSONObject("rp")
                 if (rp != null) ev.put("rp", rp)
                 if (sink == null && shouldNotify(from)) notifyMessage(from, name, text, from)
@@ -787,9 +827,6 @@ class MeshService : Service() {
         }
         for (o in copy) {
             val own = o.optString("s") == nodeId
-            val pv = o.optString("pv")
-            // our own message waits for its chosen kind of link while that kind still exists
-            if (own && pv.isNotEmpty() && mediumOf(ep) != pv && hasLink(pv)) continue
             send(ep, encodeJson(o))
             if (own) emit(JSONObject().put("k", "relayed").put("mid", o.optString("i")).put("via", mediumOf(ep)))
         }
@@ -863,7 +900,7 @@ class MeshService : Service() {
             val e = Base64.encodeToString(crypto.seal(key, meta.toString().toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
             val o = JSONObject().put("t", "bm").put("i", randomHex(8)).put("s", nodeId).put("d", k.id)
                 .put("ttl", MAX_TTL).put("hp", 0).put("pk", crypto.pubB64).put("e", e)
-                .put("bid", bid).put("c", chunks).put("ts", ts)
+                .put("bid", bid).put("c", chunks).put("ts", ts).put("pv", pv)
             markSeen(o.getString("i"))
             var usedM = forwardPref(o, pv)
             val srcB = hexToBytes(nodeId)
@@ -884,7 +921,7 @@ class MeshService : Service() {
                 pkt[17] = (chunks shr 8).toByte()
                 pkt[18] = chunks.toByte()
                 System.arraycopy(sealed, from, pkt, BHDR, to - from)
-                val um = fwd(k.id, pkt, null, pv)
+                val um = fwd(k.id, pkt, null, pv, false)
                 if (um.isNotEmpty()) usedM = um
                 Thread.sleep(if (um == "wifi") 3L else 12L)
             }
@@ -909,7 +946,7 @@ class MeshService : Service() {
         inc.body = body
         inc.mid = mid
         inc.src = src
-        inc.via = via
+        inc.via = pvOf(o, via)
         inc.pk = pk
         inc.ts = o.optLong("ts", System.currentTimeMillis())
         tryComplete(bid)
@@ -1139,6 +1176,7 @@ class MeshService : Service() {
             arr.put(
                 JSONObject().put("id", id).put("num", d?.num ?: "").put("name", d?.name ?: "")
                     .put("via", if (ep.startsWith("lan:")) "wifi" else "bt")
+                    .put("age", (System.currentTimeMillis() - (lastRx[ep] ?: System.currentTimeMillis())) / 1000)
             )
         }
         return JSONObject().put("neighbors", arr).put("peers", directory.size).put("relayed", relayed)
@@ -1169,13 +1207,7 @@ class MeshService : Service() {
                 if (lanTicks % 15 == 0) lan?.sweep()
                 val now = System.currentTimeMillis()
                 for ((ep, t) in lanSeen) {
-                    if (now - t > 10000) {
-                        lanSeen.remove(ep)
-                        neighbors.remove(ep)
-                        routes.entries.removeAll { it.value.ep == ep }
-                        schedulePeers()
-                        updateNotif()
-                    }
+                    if (now - t > 6500) dropLink(ep)
                 }
             }
             h.postDelayed(this, 3000)
@@ -1186,6 +1218,7 @@ class MeshService : Service() {
         if (!lanOn || id == nodeId || num.isEmpty()) return
         val ep = "lan:$ip"
         lanSeen[ep] = System.currentTimeMillis()
+        lastRx[ep] = System.currentTimeMillis()
         val prev = neighbors.put(ep, id)
         if (prev == null) {
             routes[id] = Route(ep, 1)
@@ -1235,24 +1268,74 @@ class MeshService : Service() {
     fun isLan(): Boolean = lanOn
 
     /**
-     * Own messages that are still not acknowledged are offered again with growing gaps
-     * (8 s, 16 s, 32 s ... up to 2 min), on the link the user chose or, if it is gone, the other one.
+     * Own messages that are still not acknowledged are offered again after 3 s, 6 s, 12 s, 24 s, 48 s and then
+     * every minute. The first retry uses the chosen link, later retries use every link at once.
      */
-    private fun resendOwn() {
+    private fun resendOwn(force: Boolean) {
         val now = System.currentTimeMillis()
         val copy = synchronized(store) { ArrayList(store) }
         for (o in copy) {
             if (o.optString("s") != nodeId) continue
             val born = o.optLong("sa")
-            if (now - born > 10 * 60 * 1000L) continue
+            if (now - born > 24 * 3600 * 1000L) continue
             val rc = o.optInt("rc", 0)
-            val gap = minOf(8000L shl minOf(rc, 4), 120000L)
-            if (now - o.optLong("lr", born) < gap) continue
-            val usedM = forwardPref(o, o.optString("pv", "bt"))
+            if (rc >= 60) continue
+            val gap = if (rc < 5) 3000L shl rc else 60000L
+            if (!force && now - o.optLong("lr", born) < gap) continue
+            val usedM = if (rc == 0) forwardPref(o, o.optString("pv", "bt")) else fwd(o.optString("d"), encodeJson(o), null, "any")
             if (usedM.isNotEmpty()) {
                 o.put("lr", now).put("rc", rc + 1)
                 emit(JSONObject().put("k", "relayed").put("mid", o.optString("i")).put("via", usedM))
             }
+        }
+    }
+
+    /** "Reconnect now": drop silent links, search again, and push everything that is waiting. */
+    fun reconnectNow() {
+        h.post {
+            val now = System.currentTimeMillis()
+            for (ep in neighbors.keys.toList()) {
+                if (now - (lastRx[ep] ?: 0L) > 4000) dropLink(ep)
+            }
+            rediscoverRun.run()
+            startNearby()
+            if (lanOn) {
+                lan?.broadcastHello()
+                lan?.sweep()
+            }
+            resendOwn(true)
+        }
+    }
+
+    /** Forget a link that went silent and, if it was Bluetooth, start looking again immediately. */
+    private fun dropLink(ep: String) {
+        val wasBt = mediumOf(ep) == "bt"
+        neighbors.remove(ep)
+        lastRx.remove(ep)
+        lanSeen.remove(ep)
+        routes.entries.removeAll { it.value.ep == ep }
+        if (wasBt) {
+            try { client.disconnectFromEndpoint(ep) } catch (_: Exception) {}
+            scheduleRediscover()
+        }
+        updateNotif()
+        schedulePeers()
+    }
+
+    /** Every 2 s each link gets a 1-byte heartbeat; a link silent for 6 s (Wi-Fi) / 10 s (Bluetooth) is dropped. */
+    private val beatTick = object : Runnable {
+        override fun run() {
+            val now = System.currentTimeMillis()
+            for (ep in neighbors.keys.toList()) {
+                val last = lastRx[ep] ?: now
+                val limit = if (mediumOf(ep) == "wifi") 6000L else 10000L
+                if (now - last > limit) {
+                    dropLink(ep)
+                } else {
+                    send(ep, byteArrayOf(4))
+                }
+            }
+            h.postDelayed(this, 2000)
         }
     }
 
@@ -1270,27 +1353,27 @@ class MeshService : Service() {
         h.postDelayed(rediscoverRun, 800)
     }
 
-    /** With no Bluetooth link we search every 10 s; with links we refresh once a minute. */
+    /** Keep advertising and searching alive (both calls are harmless if already running). */
     private val btTick = object : Runnable {
         override fun run() {
             btTicks++
             if (btOn) {
                 startAdvertising()
-                if (btCount() == 0) {
+                startDiscovery()
+                if (btCount() == 0 && btTicks % 4 == 0) {
+                    // nothing connected for a while: reset the search completely
                     try { client.stopDiscovery() } catch (_: Exception) {}
-                    startDiscovery()
-                } else if (btTicks % 6 == 0) {
                     startDiscovery()
                 }
             }
-            h.postDelayed(this, 10000)
+            h.postDelayed(this, 8000)
         }
     }
 
     private val pendTick = object : Runnable {
         override fun run() {
-            resendOwn()
-            h.postDelayed(this, 8000)
+            resendOwn(false)
+            h.postDelayed(this, 2000)
         }
     }
 
@@ -1311,7 +1394,7 @@ class MeshService : Service() {
     // ---------------------------------------------------------------- calls
 
     private fun signal(op: String, dst: String) {
-        val o = base("call", dst, MAX_TTL).put("o", op).put("pk", crypto.pubB64).put("cid", callCid)
+        val o = base("call", dst, MAX_TTL).put("o", op).put("pk", crypto.pubB64).put("cid", callCid).put("pv", callVia)
         markSeen(o.getString("i"))
         forwardPref(o, callVia)
     }
@@ -1411,7 +1494,7 @@ class MeshService : Service() {
                 if (!bind(n, src, pk, name)) return
                 when {
                     callState == "idle" -> {
-                        callState = "in"; callPeerId = src; callNum = n; callName = name; callPk = pk; callCid = cid; callVia = via
+                        callState = "in"; callPeerId = src; callNum = n; callName = name; callPk = pk; callCid = cid; callVia = pvOf(o, via)
                         startRing()
                         notifyIncoming(n, name)
                         emitCall()
